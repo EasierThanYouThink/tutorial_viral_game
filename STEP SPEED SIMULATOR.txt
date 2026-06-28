@@ -1,0 +1,462 @@
+--[[
+	STEP SPEED SIMULATOR  (LocalScript)
+	=====================================================
+	Walk around  ->  every step gives speed
+	  - a shoe icon + "+1 SPEED" pops near the player as you move
+	  - WalkSpeed actually rises by 0.05 per step (gradual), but the popup
+	    shows "+1 SPEED" because it looks more satisfying (cosmetic)
+	  - a big "<n> Speed" counter sits bottom-centre and bounces on each gain
+	  - a bottom level bar (Level X  +  current/needed) fills as you gain
+	    steps, with a celebratory animation on every level-up
+	  - 10 levels total, each needs more than the last
+
+	SAVING (DataStore):
+	  This LocalScript handles the VISUALS. The actual saving/loading is done
+	  by the server script "StepSpeedDataStore" in ServerScriptService,
+	  because DataStores can only be touched from the server. On join, this
+	  client waits for the server to send back the player's saved speed,
+	  steps and level, then starts the UI from there. As you play, it reports
+	  progress back to the server through the "StepSpeedRemote" RemoteEvent
+	  so it can be saved when you leave.
+
+	PLACEMENT: LocalScript in  StarterPlayer > StarterPlayerScripts
+	(and the matching server Script goes in ServerScriptService)
+
+	VIEWERS: upload the shoe image to Roblox yourself and paste your own
+	id into SHOE_IMAGE below.
+--]]
+--made by EasierThanYouThink
+----------------------------------------------------------------------
+-- CONFIG
+----------------------------------------------------------------------
+local SHOE_IMAGE          = "rbxassetid://SHOEID" -- <- viewers: your uploaded shoe image id
+
+-- speed math
+local START_SPEED         = 16     -- starting Humanoid WalkSpeed
+-- TWO separate numbers:
+--   DISPLAY_PER_STEP = what the on-screen "Speed" counter rises by (visible, satisfying)
+--   REAL_PER_STEP    = how much the actual Humanoid.WalkSpeed secretly rises (small, hidden)
+-- The player slowly gets faster, but the number they SEE is its own thing.
+local DISPLAY_PER_STEP    = 1      -- displayed "Speed" score gained per step
+local REAL_PER_STEP       = 0.05   -- hidden real WalkSpeed gained per step
+local POPUP_TEXT          = "+1" -- what the popup SHOWS (cosmetic, not the real amount)
+local STEP_DISTANCE       = 4      -- studs you must move to count as one "step"
+
+-- popup look
+local POPUP_SIZE          = 130    -- shoe icon size (px)
+local SPREAD_X            = 520    -- horizontal random spread of popups (px) — wide across screen
+local SPREAD_Y            = 300    -- vertical random spread (px)
+local MAX_POPUPS          = 3      -- max "+1 SPEED" popups allowed on screen at once
+local POP_OVERSHOOT       = 1.25   -- pop past full size before settling
+local RISE_DISTANCE       = 90     -- how far the popup drifts up as it fades
+local LIFETIME            = 0.7    -- seconds a popup lives
+
+-- 10 level thresholds: number of STEPS needed to COMPLETE each level
+-- (the level bar fills by step count — +1 per step — while WalkSpeed
+-- rises +0.1 per step separately). Tune freely.
+local LEVEL_REQUIREMENTS = {
+	30,    -- Level 1 -> 2
+	70,    -- 2 -> 3
+	130,   -- 3 -> 4
+	210,   -- 4 -> 5
+	310,   -- 5 -> 6
+	430,   -- 6 -> 7
+	570,   -- 7 -> 8
+	730,   -- 8 -> 9
+	910,   -- 9 -> 10
+	1110,  -- 10 (max)
+}
+local MAX_LEVEL = #LEVEL_REQUIREMENTS
+
+local WHITE = Color3.fromRGB(255, 255, 255)
+
+----------------------------------------------------------------------
+-- SERVICES
+----------------------------------------------------------------------
+local Players      = game:GetService("Players")
+local RunService   = game:GetService("RunService")
+local TweenService = game:GetService("TweenService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player    = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+-- RemoteEvent to talk to the server's DataStore script
+local remote = ReplicatedStorage:WaitForChild("StepSpeedRemote")
+
+----------------------------------------------------------------------
+-- STATE
+----------------------------------------------------------------------
+local displaySpeed = START_SPEED          -- the on-screen score (what the player sees)
+local realSpeed    = START_SPEED          -- the actual hidden Humanoid WalkSpeed
+local totalSteps   = 0                    -- total steps taken (drives the level bar)
+local level        = 1
+local distanceAcc  = 0                    -- distance accumulated since last step
+local lastPos      = nil
+local activePopups = 0                    -- how many "+1 SPEED" popups are currently on screen
+
+----------------------------------------------------------------------
+-- UI
+----------------------------------------------------------------------
+local gui = Instance.new("ScreenGui")
+gui.Name = "StepSpeedGui"
+gui.ResetOnSpawn = false
+gui.IgnoreGuiInset = true
+gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+gui.Parent = playerGui
+
+-- big speed counter (bottom-centre, above the level bar)
+local speedLabel = Instance.new("TextLabel")
+speedLabel.Name = "SpeedCounter"
+speedLabel.AnchorPoint = Vector2.new(0.5, 1)
+speedLabel.Position = UDim2.new(0.5, 0, 1, -90)
+speedLabel.Size = UDim2.new(0, 460, 0, 80)
+speedLabel.BackgroundTransparency = 1
+speedLabel.Font = Enum.Font.GothamBlack
+speedLabel.TextScaled = true
+speedLabel.TextColor3 = WHITE
+speedLabel.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+speedLabel.TextStrokeTransparency = 0.25
+speedLabel.Text = math.floor(displaySpeed) .. " Speed"
+speedLabel.Parent = gui
+local SPEED_BASE_SIZE = speedLabel.Size
+
+-- level bar container (very bottom)
+local barBG = Instance.new("Frame")
+barBG.Name = "LevelBar"
+barBG.AnchorPoint = Vector2.new(0.5, 1)
+barBG.Position = UDim2.new(0.5, 0, 1, -16)
+barBG.Size = UDim2.new(0, 900, 0, 64)
+barBG.BackgroundColor3 = Color3.fromRGB(60, 42, 22)
+barBG.BackgroundTransparency = 0.1
+barBG.Parent = gui
+local barCorner = Instance.new("UICorner")
+barCorner.CornerRadius = UDim.new(1, 0)
+barCorner.Parent = barBG
+local barStroke = Instance.new("UIStroke")
+barStroke.Color = Color3.fromRGB(230, 200, 140)
+barStroke.Thickness = 3
+barStroke.Parent = barBG
+
+-- the fill that grows left->right as you progress through the current level
+local barFill = Instance.new("Frame")
+barFill.Name = "Fill"
+barFill.AnchorPoint = Vector2.new(0, 0.5)
+barFill.Position = UDim2.new(0, 6, 0.5, 0)
+barFill.Size = UDim2.new(0, 0, 1, -12)
+barFill.BackgroundColor3 = Color3.fromRGB(240, 205, 130)
+barFill.BackgroundTransparency = 0.35
+barFill.ZIndex = 0
+local fillCorner = Instance.new("UICorner")
+fillCorner.CornerRadius = UDim.new(1, 0)
+fillCorner.Parent = barFill
+barFill.Parent = barBG
+
+-- "Level X" text (left)
+local levelText = Instance.new("TextLabel")
+levelText.Name = "LevelText"
+levelText.AnchorPoint = Vector2.new(0, 0.5)
+levelText.Position = UDim2.new(0, 28, 0.5, 0)
+levelText.Size = UDim2.new(0, 260, 0.7, 0)
+levelText.BackgroundTransparency = 1
+levelText.Font = Enum.Font.GothamBlack
+levelText.TextScaled = true
+levelText.TextXAlignment = Enum.TextXAlignment.Left
+levelText.TextColor3 = WHITE
+levelText.TextStrokeTransparency = 0.4
+levelText.Text = "Level " .. level
+levelText.ZIndex = 2
+levelText.Parent = barBG
+
+-- "current / needed" progress text (right)
+local progressText = Instance.new("TextLabel")
+progressText.Name = "ProgressText"
+progressText.AnchorPoint = Vector2.new(1, 0.5)
+progressText.Position = UDim2.new(1, -28, 0.5, 0)
+progressText.Size = UDim2.new(0, 320, 0.7, 0)
+progressText.BackgroundTransparency = 1
+progressText.Font = Enum.Font.GothamBlack
+progressText.TextScaled = true
+progressText.TextXAlignment = Enum.TextXAlignment.Right
+progressText.TextColor3 = WHITE
+progressText.TextStrokeTransparency = 0.4
+progressText.Text = "0 / " .. LEVEL_REQUIREMENTS[1]
+progressText.ZIndex = 2
+progressText.Parent = barBG
+
+----------------------------------------------------------------------
+-- LEVEL BAR HELPERS
+----------------------------------------------------------------------
+-- speed gained at the START of the current level (sum of previous reqs)
+local function levelFloor(lv)
+	local floorVal = 0
+	for i = 1, lv - 1 do
+		floorVal += LEVEL_REQUIREMENTS[i]
+	end
+	return floorVal
+end
+
+local function refreshBar()
+	if level >= MAX_LEVEL then
+		barFill.Size = UDim2.new(1, -12, 1, -12)
+		levelText.Text = "Level " .. MAX_LEVEL .. " (MAX)"
+		progressText.Text = "MAX"
+		return
+	end
+	local floorVal  = levelFloor(level)
+	local needed    = LEVEL_REQUIREMENTS[level]
+	local intoLevel = totalSteps - floorVal
+	local ratio     = math.clamp(intoLevel / needed, 0, 1)
+
+	-- tween the fill smoothly
+	TweenService:Create(
+		barFill,
+		TweenInfo.new(0.15, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		{Size = UDim2.new(ratio, -12, 1, -12)}
+	):Play()
+
+	levelText.Text = "Level " .. level
+	progressText.Text = math.floor(intoLevel) .. " / " .. needed
+end
+
+-- celebratory level-up animation: bar punches bigger then springs back,
+-- and the level text flashes up in scale
+local function playLevelUpAnim()
+	-- bar punch
+	local baseSize = UDim2.new(0, 900, 0, 64)
+	barBG.Size = UDim2.new(0, 900 * 1.06, 0, 64 * 1.18)
+	TweenService:Create(
+		barBG,
+		TweenInfo.new(0.35, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+		{Size = baseSize}
+	):Play()
+
+	-- level text pop
+	local lvBase = levelText.Size
+	levelText.Size = UDim2.new(lvBase.X.Scale, lvBase.X.Offset, lvBase.Y.Scale * 1.4, 0)
+	TweenService:Create(
+		levelText,
+		TweenInfo.new(0.4, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+		{Size = lvBase}
+	):Play()
+
+	-- quick stroke flash on the bar
+	barStroke.Thickness = 8
+	TweenService:Create(
+		barStroke,
+		TweenInfo.new(0.4, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		{Thickness = 3}
+	):Play()
+end
+
+local function checkLevelUp()
+	while level < MAX_LEVEL and totalSteps >= levelFloor(level) + LEVEL_REQUIREMENTS[level] do
+		level += 1
+		playLevelUpAnim()
+	end
+	refreshBar()
+end
+
+----------------------------------------------------------------------
+-- SPEED COUNTER BOUNCE
+----------------------------------------------------------------------
+local speedBounce
+local function bounceSpeedLabel()
+	if speedBounce then speedBounce:Cancel() end
+	speedLabel.Size = UDim2.new(
+		SPEED_BASE_SIZE.X.Scale, SPEED_BASE_SIZE.X.Offset * 1.18,
+		SPEED_BASE_SIZE.Y.Scale, SPEED_BASE_SIZE.Y.Offset * 1.18
+	)
+	speedBounce = TweenService:Create(
+		speedLabel,
+		TweenInfo.new(0.22, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+		{Size = SPEED_BASE_SIZE}
+	)
+	speedBounce:Play()
+end
+
+----------------------------------------------------------------------
+-- SHOE POPUP  (with pop animation)
+----------------------------------------------------------------------
+local function spawnShoePopup()
+	if activePopups >= MAX_POPUPS then return end -- cap reached, skip this one
+
+	local char = player.Character
+	local cam = workspace.CurrentCamera
+	if not char or not cam then return end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	if not hrp then return end
+
+	-- anchor the popup near the player's on-screen position
+	local screenPoint, onScreen = cam:WorldToViewportPoint(hrp.Position)
+	if not onScreen then return end
+
+	activePopups += 1
+
+	local offsetX = math.random(-SPREAD_X, SPREAD_X)
+	local offsetY = math.random(-SPREAD_Y, SPREAD_Y) - 40 -- bias slightly up, around the body
+	local startX = screenPoint.X + offsetX
+	local startY = screenPoint.Y + offsetY
+
+	-- container so shoe + text pop together
+	local holder = Instance.new("Frame")
+	holder.AnchorPoint = Vector2.new(0.5, 0.5)
+	holder.Position = UDim2.new(0, startX, 0, startY)
+	holder.Size = UDim2.new(0, 0, 0, 0)
+	holder.BackgroundTransparency = 1
+	holder.Parent = gui
+
+	local shoe = Instance.new("ImageLabel")
+	shoe.AnchorPoint = Vector2.new(0.5, 0.5)
+	shoe.Position = UDim2.new(0.5, 0, 0.5, 0)
+	shoe.Size = UDim2.new(1, 0, 1, 0)
+	shoe.BackgroundTransparency = 1
+	shoe.Image = SHOE_IMAGE
+	shoe.Parent = holder
+
+	local txt = Instance.new("TextLabel")
+	txt.AnchorPoint = Vector2.new(0, 0.5)
+	txt.Position = UDim2.new(1, 6, 0.5, 0)   -- to the right of the shoe
+	txt.Size = UDim2.new(1.2, 0, 0.55, 0)
+	txt.BackgroundTransparency = 1
+	txt.Font = Enum.Font.GothamBlack
+	txt.TextScaled = true
+	txt.TextXAlignment = Enum.TextXAlignment.Left
+	txt.TextColor3 = WHITE
+	txt.TextStrokeColor3 = Color3.fromRGB(0, 0, 0)
+	txt.TextStrokeTransparency = 0.2
+	txt.Text = POPUP_TEXT
+	txt.Parent = holder
+
+	-- 1) POP out to oversized
+	local oversized = POPUP_SIZE * POP_OVERSHOOT
+	local popTween = TweenService:Create(
+		holder,
+		TweenInfo.new(0.16, Enum.EasingStyle.Back, Enum.EasingDirection.Out),
+		{Size = UDim2.new(0, oversized, 0, oversized)}
+	)
+	-- 2) settle to real size
+	local settleTween = TweenService:Create(
+		holder,
+		TweenInfo.new(0.12, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
+		{Size = UDim2.new(0, POPUP_SIZE, 0, POPUP_SIZE)}
+	)
+	-- 3) rise + fade
+	local riseInfo = TweenInfo.new(LIFETIME - 0.28, Enum.EasingStyle.Quad, Enum.EasingDirection.In)
+	local riseTween = TweenService:Create(holder, riseInfo, {
+		Position = UDim2.new(0, startX, 0, startY - RISE_DISTANCE),
+	})
+	local shoeFade = TweenService:Create(shoe, riseInfo, {ImageTransparency = 1})
+	local txtFade  = TweenService:Create(txt, riseInfo, {TextTransparency = 1, TextStrokeTransparency = 1})
+
+	popTween:Play()
+	popTween.Completed:Connect(function() settleTween:Play() end)
+	settleTween.Completed:Connect(function()
+		riseTween:Play()
+		shoeFade:Play()
+		txtFade:Play()
+	end)
+	riseTween.Completed:Connect(function()
+		holder:Destroy()
+		activePopups -= 1
+	end)
+end
+
+----------------------------------------------------------------------
+-- ONE STEP
+----------------------------------------------------------------------
+local function onStep()
+	displaySpeed += DISPLAY_PER_STEP  -- the visible score
+	realSpeed    += REAL_PER_STEP     -- the hidden real WalkSpeed
+	totalSteps   += 1                 -- level bar advances by 1 per step
+
+	-- apply the HIDDEN real WalkSpeed to the character (player gets faster slowly)
+	local char = player.Character
+	if char then
+		local humanoid = char:FindFirstChildOfClass("Humanoid")
+		if humanoid then humanoid.WalkSpeed = realSpeed end
+	end
+
+	-- the on-screen counter shows the DISPLAY score, not the real speed
+	speedLabel.Text = math.floor(displaySpeed) .. " Speed"
+	bounceSpeedLabel()
+	spawnShoePopup()
+	checkLevelUp()
+end
+
+----------------------------------------------------------------------
+-- MOVEMENT DETECTION  (count a "step" every STEP_DISTANCE studs moved)
+----------------------------------------------------------------------
+RunService.RenderStepped:Connect(function()
+	local char = player.Character
+	if not char then return end
+	local hrp = char:FindFirstChild("HumanoidRootPart")
+	local humanoid = char:FindFirstChildOfClass("Humanoid")
+	if not hrp or not humanoid then return end
+
+	-- only count while actually moving on the ground
+	if humanoid.MoveDirection.Magnitude > 0 then
+		if lastPos then
+			local moved = (hrp.Position - lastPos).Magnitude
+			distanceAcc += moved
+			while distanceAcc >= STEP_DISTANCE do
+				distanceAcc -= STEP_DISTANCE
+				onStep()
+			end
+		end
+		lastPos = hrp.Position
+	else
+		lastPos = hrp.Position
+	end
+end)
+
+-- reset baseline on respawn so we don't get a huge jump
+player.CharacterAdded:Connect(function()
+	task.wait(0.3)
+	lastPos = nil
+	distanceAcc = 0
+	local char = player.Character
+	if char then
+		local humanoid = char:FindFirstChildOfClass("Humanoid")
+		if humanoid then humanoid.WalkSpeed = realSpeed end
+	end
+end)
+
+----------------------------------------------------------------------
+-- DATASTORE SYNC
+----------------------------------------------------------------------
+-- 1) when the server sends our saved data, start the UI from there
+remote.OnClientEvent:Connect(function(action, data)
+	if action == "load" and type(data) == "table" then
+		displaySpeed = data.displaySpeed or displaySpeed
+		realSpeed    = data.realSpeed or realSpeed
+		totalSteps   = data.steps or totalSteps
+		level        = data.level or level
+
+		-- apply loaded HIDDEN real speed to the character
+		local char = player.Character
+		if char then
+			local humanoid = char:FindFirstChildOfClass("Humanoid")
+			if humanoid then humanoid.WalkSpeed = realSpeed end
+		end
+
+		-- counter shows the display score
+		speedLabel.Text = math.floor(displaySpeed) .. " Speed"
+		refreshBar()
+	end
+end)
+
+-- 2) report our progress to the server every few seconds so it can be saved
+task.spawn(function()
+	while true do
+		task.wait(5)
+		remote:FireServer("update", {
+			displaySpeed = displaySpeed,
+			realSpeed = realSpeed,
+			steps = totalSteps,
+			level = level,
+		})
+	end
+end)
+
+refreshBar()
