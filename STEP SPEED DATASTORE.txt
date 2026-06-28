@@ -1,0 +1,145 @@
+--[[
+	STEP SPEED — DATASTORE (Server Script)
+	=====================================================
+	Saves and loads each player's progress so it persists between sessions.
+
+	WHAT IT SAVES: total speed, total steps, and level.
+	  - When a player JOINS, their saved data is loaded and sent to their
+	    client so the UI starts where they left off.
+	  - While playing, the client tells the server its latest progress
+	    through a RemoteEvent, and the server keeps the newest values.
+	  - When a player LEAVES (and on server shutdown), the server writes
+	    their data to the DataStore.
+
+	WHY THIS IS ON THE SERVER:
+	  DataStores can ONLY be accessed from the server — a LocalScript
+	  cannot save data. So the actual numbers live here, and the client
+	  just handles the visuals + tells the server when progress changes.
+
+	PLACEMENT: a Script (NOT LocalScript) in  ServerScriptService
+
+	SETUP REQUIRED:
+	  - In Studio: Game Settings > Security > enable
+	    "Enable Studio Access to API Services" (otherwise DataStores
+	    won't work while testing in Studio).
+--]]
+--made by EasierThanYouThink
+
+local Players            = game:GetService("Players")
+local DataStoreService   = game:GetService("DataStoreService")
+local ReplicatedStorage  = game:GetService("ReplicatedStorage")
+
+local speedStore = DataStoreService:GetDataStore("StepSpeed_v1")
+
+-- default progress for a brand-new player
+local DEFAULT_DATA = {
+	displaySpeed = 16,  -- the visible "Speed" score
+	realSpeed = 16,     -- the hidden actual WalkSpeed
+	steps = 0,
+	level = 1,
+}
+
+----------------------------------------------------------------------
+-- REMOTE: lets the client send updated progress + receive loaded data
+----------------------------------------------------------------------
+local remote = ReplicatedStorage:FindFirstChild("StepSpeedRemote")
+if not remote then
+	remote = Instance.new("RemoteEvent")
+	remote.Name = "StepSpeedRemote"
+	remote.Parent = ReplicatedStorage
+end
+
+-- live progress held in memory while the player is in-game
+local liveData = {} -- [player] = {speed=, steps=, level=}
+
+----------------------------------------------------------------------
+-- LOAD on join
+----------------------------------------------------------------------
+local function loadData(player)
+	local key = "Player_" .. player.UserId
+	local data
+
+	-- pcall protects against DataStore errors (network hiccups, etc.)
+	local ok, err = pcall(function()
+		data = speedStore:GetAsync(key)
+	end)
+
+	if not ok then
+		warn("Failed to load data for " .. player.Name .. ": " .. tostring(err))
+	end
+
+	-- use saved data if it exists, otherwise start fresh
+	if type(data) == "table" then
+		liveData[player] = {
+			displaySpeed = data.displaySpeed or DEFAULT_DATA.displaySpeed,
+			realSpeed = data.realSpeed or DEFAULT_DATA.realSpeed,
+			steps = data.steps or DEFAULT_DATA.steps,
+			level = data.level or DEFAULT_DATA.level,
+		}
+	else
+		liveData[player] = {
+			displaySpeed = DEFAULT_DATA.displaySpeed,
+			realSpeed = DEFAULT_DATA.realSpeed,
+			steps = DEFAULT_DATA.steps,
+			level = DEFAULT_DATA.level,
+		}
+	end
+
+	-- send the loaded values to the client so its UI starts where it left off
+	remote:FireClient(player, "load", liveData[player])
+end
+
+----------------------------------------------------------------------
+-- SAVE on leave / shutdown
+----------------------------------------------------------------------
+local function saveData(player)
+	local data = liveData[player]
+	if not data then return end
+
+	local key = "Player_" .. player.UserId
+	local ok, err = pcall(function()
+		speedStore:SetAsync(key, data)
+	end)
+
+	if not ok then
+		warn("Failed to save data for " .. player.Name .. ": " .. tostring(err))
+	end
+
+	liveData[player] = nil
+end
+
+----------------------------------------------------------------------
+-- The client reports its latest progress; server keeps the newest values
+----------------------------------------------------------------------
+remote.OnServerEvent:Connect(function(player, action, payload)
+	if action == "update" and type(payload) == "table" then
+		local data = liveData[player]
+		if not data then return end
+		-- basic sanity: only accept numbers, never let values go backwards
+		if type(payload.displaySpeed) == "number" and payload.displaySpeed >= data.displaySpeed then
+			data.displaySpeed = payload.displaySpeed
+		end
+		if type(payload.realSpeed) == "number" and payload.realSpeed >= data.realSpeed then
+			data.realSpeed = payload.realSpeed
+		end
+		if type(payload.steps) == "number" and payload.steps >= data.steps then
+			data.steps = payload.steps
+		end
+		if type(payload.level) == "number" and payload.level >= data.level then
+			data.level = payload.level
+		end
+	end
+end)
+
+----------------------------------------------------------------------
+-- CONNECTIONS
+----------------------------------------------------------------------
+Players.PlayerAdded:Connect(loadData)
+Players.PlayerRemoving:Connect(saveData)
+
+-- make sure data saves if the server shuts down with players still in it
+game:BindToClose(function()
+	for _, player in ipairs(Players:GetPlayers()) do
+		saveData(player)
+	end
+end)
