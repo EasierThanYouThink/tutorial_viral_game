@@ -22,7 +22,7 @@ This is the full system from the video. Follow the steps below to drop it into y
 3. Once it's uploaded, right-click it → **Copy ID to Clipboard**.
 4. Open `StepSpeedClient.lua` and find this line near the top:
    ```lua
-   local SHOE_IMAGE = "rbxassetid://128110171533831"
+   local SHOE_IMAGE = "rbxassetid://YOURSHOEID"
    ```
    Replace the number with **your own** uploaded image ID.
 
